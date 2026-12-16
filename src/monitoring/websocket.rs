@@ -335,3 +335,276 @@ where
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::start_event_monitoring;
+    use crate::events::BotEvent;
+    use crate::models::Borrow;
+    use alloy_primitives::{Address, B256};
+    use alloy_provider::{Provider, ProviderBuilder};
+    use alloy_sol_types::SolEvent;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, Mutex};
+
+    const VICTIM_BLOCK: u64 = 1_002;
+    const VICTIM: Address = Address::repeat_byte(0x11);
+
+    struct RpcState {
+        head: u64,
+        borrow_topic: String,
+        borrow_failures: u32,
+        /// (from, to) for every Borrow `eth_getLogs` the poller issued.
+        borrow_ranges: Vec<(u64, u64)>,
+    }
+
+    fn normalize_hex(value: &str) -> String {
+        value.trim().trim_start_matches("0x").to_ascii_lowercase()
+    }
+
+    fn parse_block(value: &Value) -> Option<u64> {
+        match value {
+            Value::String(text) => {
+                if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16).ok()
+                } else {
+                    text.parse().ok()
+                }
+            }
+            Value::Number(number) => number.as_u64(),
+            _ => None,
+        }
+    }
+
+    fn topic0(filter: &Value) -> Option<String> {
+        let topics = filter.get("topics")?.as_array()?;
+        let first = topics.first()?;
+        match first {
+            Value::String(text) => Some(normalize_hex(text)),
+            Value::Array(items) => items.first().and_then(Value::as_str).map(normalize_hex),
+            _ => None,
+        }
+    }
+
+    fn borrower_log() -> Value {
+        let reserve = Address::repeat_byte(0x22);
+        let topic = |value: B256| format!("{value:#x}");
+        json!({
+            "address": format!("{:#x}", Address::repeat_byte(0xA2)),
+            "topics": [
+                format!("{:#x}", Borrow::SIGNATURE_HASH),
+                topic(B256::left_padding_from(reserve.as_slice())),
+                topic(B256::left_padding_from(VICTIM.as_slice())),
+            ],
+            "data": "0x",
+            "blockHash": format!("{:#x}", B256::repeat_byte(0x44)),
+            "blockNumber": format!("0x{VICTIM_BLOCK:x}"),
+            "transactionHash": format!("{:#x}", B256::repeat_byte(0x55)),
+            "transactionIndex": "0x0",
+            "logIndex": "0x0",
+            "removed": false,
+        })
+    }
+
+    fn rpc_response(id: &Value, result: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        })
+    }
+
+    fn rpc_error(id: &Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32005,
+                "message": "query returned more than 10000 results",
+            },
+        })
+    }
+
+    /// Answer one JSON-RPC request the way an Ethereum node does.
+    ///
+    /// The first Borrow `eth_getLogs` whose range contains the victim block
+    /// returns a JSON-RPC error. Alloy turns that payload into `Err`
+    /// (`alloy-json-rpc` 0.5.4 `transform_response`). A later query that still
+    /// covers the block returns the borrow log. Queries that start after the
+    /// block return no logs.
+    fn handle_rpc(state: &mut RpcState, request: &Value) -> Value {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "eth_blockNumber" => rpc_response(&id, Value::String(format!("0x{:x}", state.head))),
+            "eth_getLogs" => {
+                let filter = request
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .and_then(|params| params.first())
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let from = filter.get("fromBlock").and_then(parse_block).unwrap_or(0);
+                let to = filter.get("toBlock").and_then(parse_block).unwrap_or(0);
+                let is_borrow = topic0(&filter).as_deref() == Some(state.borrow_topic.as_str());
+                if is_borrow {
+                    state.borrow_ranges.push((from, to));
+                }
+                let covers_victim = from <= VICTIM_BLOCK && to >= VICTIM_BLOCK;
+                if is_borrow && covers_victim && state.borrow_failures == 0 {
+                    state.borrow_failures += 1;
+                    rpc_error(&id)
+                } else if is_borrow && covers_victim {
+                    rpc_response(&id, json!([borrower_log()]))
+                } else {
+                    rpc_response(&id, json!([]))
+                }
+            }
+            _ => rpc_error(&id),
+        }
+    }
+
+    async fn read_one_http(socket: &mut tokio::net::TcpStream, buf: &mut Vec<u8>) -> Option<String> {
+        loop {
+            if let Some(header_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                let header = std::str::from_utf8(&buf[..header_end]).ok()?;
+                let mut content_len = 0usize;
+                for line in header.split("\r\n") {
+                    if let Some(value) = line
+                        .split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map(|(_, value)| value.trim())
+                    {
+                        content_len = value.parse().ok()?;
+                    }
+                }
+                let body_start = header_end + 4;
+                let body_end = body_start + content_len;
+                if buf.len() >= body_end {
+                    let body = std::str::from_utf8(&buf[body_start..body_end])
+                        .ok()?
+                        .to_string();
+                    buf.drain(..body_end);
+                    return Some(body);
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            let read = socket.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    async fn serve(listener: TcpListener, state: Arc<Mutex<RpcState>>) {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                while let Some(body) = read_one_http(&mut socket, &mut buf).await {
+                    let request: Value = match serde_json::from_str(&body) {
+                        Ok(value) => value,
+                        Err(_) => break,
+                    };
+                    let response = {
+                        let mut state = state.lock().await;
+                        handle_rpc(&mut state, &request)
+                    };
+                    let payload = response.to_string();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n",
+                        payload.len()
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_err()
+                        || socket.write_all(payload.as_bytes()).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    /// HTTP polling must not drop a borrower whose only pool log was in a
+    /// block range where `eth_getLogs` failed. A later poll has to read that
+    /// range again and enqueue the borrower.
+    #[tokio::test]
+    async fn failed_log_query_does_not_drop_borrower_from_watch_list() {
+        super::LAST_PROCESSED_BLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(RpcState {
+            head: 1_000,
+            borrow_topic: normalize_hex(&format!("{:#x}", Borrow::SIGNATURE_HASH)),
+            borrow_failures: 0,
+            borrow_ranges: Vec::new(),
+        }));
+        tokio::spawn(serve(listener, Arc::clone(&state)));
+
+        let url: url::Url = format!("http://{addr}").parse().unwrap();
+        let provider = Arc::new(ProviderBuilder::new().on_http(url.clone()).boxed());
+        let ws_provider: Arc<dyn Provider> =
+            Arc::new(ProviderBuilder::new().on_http(url).boxed());
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+
+        // A URL that does not start with ws:// or wss:// selects HTTP polling.
+        start_event_monitoring(provider, ws_provider, &format!("http://{addr}"), event_tx, None)
+            .await
+            .unwrap();
+
+        let bump = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            {
+                let mut state = bump.lock().await;
+                if state.head == 1_000 {
+                    state.head = VICTIM_BLOCK + 2;
+                }
+            }
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let mut state = bump.lock().await;
+                if state.borrow_failures >= 1 && state.head == VICTIM_BLOCK + 2 {
+                    state.head = VICTIM_BLOCK + 8;
+                    break;
+                }
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(28);
+        let mut saw_victim = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, event_rx.recv()).await {
+                Ok(Some(BotEvent::UserPositionChanged(user))) if user == VICTIM => {
+                    saw_victim = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+
+        let state = state.lock().await;
+        assert!(
+            state.borrow_failures >= 1,
+            "the poller never issued a Borrow getLogs that failed; ranges {:?}",
+            state.borrow_ranges
+        );
+        assert!(
+            saw_victim,
+            "borrower {} in block {VICTIM_BLOCK} was not reported after Borrow getLogs failed; later polls requested {:?}",
+            VICTIM,
+            state.borrow_ranges
+        );
+    }
+}
