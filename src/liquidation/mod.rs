@@ -3,6 +3,9 @@ pub mod executor;
 pub mod opportunity;
 pub mod profitability;
 
+#[cfg(test)]
+mod rpc_profit_dos_tests;
+
 pub use assets::{
     find_best_liquidation_pair, get_asset_config, init_base_mainnet_assets,
     init_assets_from_protocol, init_assets_from_file, load_asset_configs_from_file,
