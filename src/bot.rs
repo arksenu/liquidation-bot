@@ -747,3 +747,7 @@ where
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "priority_queue_bounds.rs"]
+mod priority_queue_bounds;
