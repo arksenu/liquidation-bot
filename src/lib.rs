@@ -11,3 +11,6 @@ pub use bot::LiquidationBot;
 pub use config::BotConfig;
 pub use events::BotEvent;
 pub use models::*;
+
+#[cfg(test)]
+mod gas_price_security;
