@@ -69,3 +69,7 @@ async-trait = "0.1"
 
 # CLI parsing
 clap = { version = "4.0", features = ["derive"] }
+
+[dev-dependencies]
+# WebSocket server for the liquidation-monitor RPC tests. Already in Cargo.lock.
+tokio-tungstenite = "=0.24.0"
